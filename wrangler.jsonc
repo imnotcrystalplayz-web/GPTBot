@@ -1,3 +1,4 @@
+
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "gptbot",
@@ -7,6 +8,22 @@
   "ai": {
     "binding": "AI"
   },
+
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "USER_DATA",
+        "class_name": "UserMemory"
+      }
+    ]
+  },
+
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UserMemory"]
+    }
+  ],
 
   "vars": {
     "GUILD_ID": "1584210524151873538",
