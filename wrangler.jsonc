@@ -4,6 +4,10 @@
   "main": "worker.js",
   "compatibility_date": "2026-12-21",
 
+  "ai": {
+    "binding": "AI"
+  },
+
   "vars": {
     "GUILD_ID": "1584210524151873538",
     "GPTBOT_CHANNEL_ID": "1584585126439035001"
