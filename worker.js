@@ -1,7 +1,7 @@
 
 const DISCORD_API = "https://discord.com/api/v10";
 
-const VERSION = "GPTB-2.0";
+const VERSION = "GPTB-2.1";
 const MODEL = "@cf/google/gemma-4-26b-a4b-it";
 
 const OFF_TOPIC =
@@ -48,7 +48,7 @@ LOBBYBOT KNOWLEDGE:
 
 GPTBOT KNOWLEDGE:
 - GPTBot answers questions about the owner, server and its custom bot systems.
-- GPTB-2.0 uses an AI model to understand questions and generate answers.
+- GPTB-2.1 uses an AI model to understand questions and generate answers.
 - Replies are ephemeral.
 
 ANSWER RULES:
@@ -56,7 +56,6 @@ ANSWER RULES:
 - Use your own wording.
 - Be helpful and concise, but give enough detail.
 - Understand the meaning of the question, not just individual keywords.
-- Answer follow-up questions using the conversation history provided.
 - Never claim a feature exists unless it is documented above.
 - If asked about something server-related that is not documented, say that you do not have that information yet.
 - Never invent owner information, commands, balances, permissions or server features.
@@ -65,7 +64,8 @@ ANSWER RULES:
 - Unrelated general questions, homework, entertainment questions and unrelated personal questions are OFF-TOPIC.
 
 OUTPUT FORMAT:
-Return ONLY valid JSON. No Markdown fences.
+Return ONLY valid JSON. No Markdown fences or additional text.
+
 Use this exact structure:
 {
   "on_topic": true,
@@ -104,7 +104,10 @@ function hexToBytes(hex) {
   const bytes = new Uint8Array(hex.length / 2);
 
   for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    bytes[i] = parseInt(
+      hex.slice(i * 2, i * 2 + 2),
+      16
+    );
   }
 
   return bytes;
@@ -159,42 +162,148 @@ function buildCard(title, description, accent = 0x2389E8) {
   };
 }
 
-function parseAIResponse(result) {
-  let output =
-    result?.response ??
-    result?.output_text ??
-    result?.result?.response ??
-    "";
+// --------------------------------
+// AI RESPONSE EXTRACTION
+// --------------------------------
 
-  if (typeof output !== "string") {
-    output = JSON.stringify(output);
-  }
+function extractAIText(result) {
+  const possibleOutputs = [
+    result?.response,
+    result?.output_text,
+    result?.result?.response,
+    result?.choices?.[0]?.message?.content,
+    result?.choices?.[0]?.text
+  ];
 
-  output = output.trim();
+  for (const output of possibleOutputs) {
+    if (typeof output === "string" && output.trim()) {
+      return output.trim();
+    }
 
-  // Remove optional Markdown code fences.
-  output = output
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/, "")
-    .trim();
+    if (Array.isArray(output)) {
+      const text = output
+        .map(item => {
+          if (typeof item === "string") return item;
+          return item?.text || item?.content || "";
+        })
+        .join("");
 
-  try {
-    return JSON.parse(output);
-  } catch {
-    const start = output.indexOf("{");
-    const end = output.lastIndexOf("}");
+      if (text.trim()) return text.trim();
+    }
 
-    if (start !== -1 && end > start) {
-      try {
-        return JSON.parse(output.slice(start, end + 1));
-      } catch {
-        return null;
+    if (
+      output &&
+      typeof output === "object"
+    ) {
+      if (typeof output.text === "string") {
+        return output.text.trim();
+      }
+
+      if (typeof output.content === "string") {
+        return output.content.trim();
       }
     }
+  }
+
+  return "";
+}
+
+function parseAIResponse(result) {
+  const output = extractAIText(result);
+
+  if (!output) {
+    console.error(
+      "GPTBot: Empty or unsupported AI response.",
+      JSON.stringify(result).slice(0, 5000)
+    );
 
     return null;
   }
+
+  let cleaned = output
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  // First: parse the entire response.
+  try {
+    return JSON.parse(cleaned);
+  } catch {}
+
+  // Second: find a JSON object inside additional text.
+  const start = cleaned.indexOf("{");
+
+  if (start !== -1) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = start; i < cleaned.length; i++) {
+      const char = cleaned[i];
+
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (char === "\\") {
+          escaped = true;
+        } else if (char === '"') {
+          inString = false;
+        }
+
+        continue;
+      }
+
+      if (char === '"') {
+        inString = true;
+      } else if (char === "{") {
+        depth++;
+      } else if (char === "}") {
+        depth--;
+
+        if (depth === 0) {
+          try {
+            return JSON.parse(
+              cleaned.slice(start, i + 1)
+            );
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Third: accept ordinary text if the model ignored JSON instructions.
+  // This prevents an otherwise usable answer from becoming an error.
+  console.warn(
+    "GPTBot: Model returned plain text instead of JSON.",
+    cleaned.slice(0, 3000)
+  );
+
+  if (!cleaned) return null;
+
+  if (
+    cleaned.toLowerCase().includes("error - off-topic") ||
+    cleaned.includes(OFF_TOPIC)
+  ) {
+    return {
+      on_topic: false,
+      heading: "Error - Off-Topic",
+      answer: OFF_TOPIC
+    };
+  }
+
+  return {
+    on_topic: true,
+    heading: "Server Information",
+    answer: cleaned
+  };
 }
+
+// --------------------------------
+// RESPONSE VALIDATION
+// --------------------------------
 
 function validateAIResponse(data) {
   const allowedHeadings = [
@@ -214,7 +323,10 @@ function validateAIResponse(data) {
     return null;
   }
 
-  if (typeof data.answer !== "string" || !data.answer.trim()) {
+  if (
+    typeof data.answer !== "string" ||
+    !data.answer.trim()
+  ) {
     return null;
   }
 
@@ -236,6 +348,10 @@ function validateAIResponse(data) {
     answer: data.answer.trim().slice(0, 3900)
   };
 }
+
+// --------------------------------
+// AI REQUEST
+// --------------------------------
 
 async function askAI(env, question, history = []) {
   const messages = [
@@ -263,11 +379,21 @@ async function askAI(env, question, history = []) {
   const validated = validateAIResponse(parsed);
 
   if (!validated) {
-    throw new Error("The AI returned an invalid response.");
+    console.error(
+      "GPTBot: AI response validation failed."
+    );
+
+    throw new Error(
+      "The AI returned an invalid response."
+    );
   }
 
   return validated;
 }
+
+// --------------------------------
+// DISCORD RESPONSE EDITING
+// --------------------------------
 
 async function editInteractionResponse(
   applicationId,
@@ -287,9 +413,16 @@ async function editInteractionResponse(
 
   if (!response.ok) {
     const details = await response.text();
-    throw new Error(`Discord response edit failed: ${details}`);
+
+    throw new Error(
+      `Discord response edit failed: ${details}`
+    );
   }
 }
+
+// --------------------------------
+// PROCESS AI INTERACTION
+// --------------------------------
 
 async function processAIInteraction(interaction, env) {
   const question =
@@ -327,31 +460,42 @@ async function processAIInteraction(interaction, env) {
   } catch (error) {
     console.error("GPTBot AI error:", error);
 
-    await editInteractionResponse(
-      interaction.application_id,
-      interaction.token,
-      {
-        flags: 32768,
-        allowed_mentions: {
-          parse: []
-        },
-        components: [
-          {
-            type: 17,
-            accent_color: 0xE04444,
-            components: [
-              {
-                type: 10,
-                content:
-                  "# Error - AI Unavailable\n\nGPTBot couldn't process your question right now. Please try again shortly."
-              }
-            ]
-          }
-        ]
-      }
-    );
+    try {
+      await editInteractionResponse(
+        interaction.application_id,
+        interaction.token,
+        {
+          flags: 32768,
+          allowed_mentions: {
+            parse: []
+          },
+          components: [
+            {
+              type: 17,
+              accent_color: 0xE04444,
+              components: [
+                {
+                  type: 10,
+                  content:
+                    "# Error - AI Unavailable\n\nGPTBot couldn't process your question right now. Please try again shortly."
+                }
+              ]
+            }
+          ]
+        }
+      );
+    } catch (editError) {
+      console.error(
+        "GPTBot Discord error:",
+        editError
+      );
+    }
   }
 }
+
+// --------------------------------
+// SLASH COMMAND REGISTRATION
+// --------------------------------
 
 async function registerCommand(env) {
   const command = {
@@ -398,10 +542,15 @@ async function registerCommand(env) {
   });
 }
 
+// --------------------------------
+// MAIN WORKER
+// --------------------------------
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
+    // Health check
     if (url.pathname === "/health") {
       return json({
         bot: "GPTBot",
@@ -412,6 +561,7 @@ export default {
       });
     }
 
+    // Version information
     if (url.pathname === "/version") {
       return json({
         bot: "GPTBot",
@@ -421,7 +571,11 @@ export default {
       });
     }
 
-    if (url.pathname === "/register" && request.method === "POST") {
+    // Register slash command
+    if (
+      url.pathname === "/register" &&
+      request.method === "POST"
+    ) {
       const auth = request.headers.get("Authorization");
 
       if (
@@ -436,7 +590,11 @@ export default {
       return registerCommand(env);
     }
 
-    if (url.pathname !== "/" || request.method !== "POST") {
+    // Discord interactions
+    if (
+      url.pathname !== "/" ||
+      request.method !== "POST"
+    ) {
       return json({
         error: "Not found"
       }, 404);
@@ -458,7 +616,7 @@ export default {
 
     const interaction = JSON.parse(body);
 
-    // Discord endpoint verification.
+    // Discord endpoint verification
     if (interaction.type === 1) {
       return json({
         type: 1
@@ -477,8 +635,10 @@ export default {
       }, 400);
     }
 
-    // Only allow GPTBot in its designated channel.
-    if (interaction.channel_id !== env.GPTBOT_CHANNEL_ID) {
+    // Channel restriction
+    if (
+      interaction.channel_id !== env.GPTBOT_CHANNEL_ID
+    ) {
       return json({
         type: 4,
         data: buildCard(
@@ -489,6 +649,7 @@ export default {
       });
     }
 
+    // AI binding check
     if (!env.AI) {
       return json({
         type: 4,
@@ -500,6 +661,7 @@ export default {
       });
     }
 
+    // Question validation
     const question =
       interaction.data.options?.find(
         option => option.name === "msg"
@@ -516,8 +678,9 @@ export default {
       });
     }
 
-    // Defer immediately so AI inference has time to finish.
-    // 64 = ephemeral; 32768 = Components V2.
+    // Defer immediately.
+    // 64 = ephemeral.
+    // 32768 = Components V2.
     ctx.waitUntil(
       processAIInteraction(interaction, env)
     );
