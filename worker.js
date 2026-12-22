@@ -3,8 +3,8 @@ import { DurableObject } from "cloudflare:workers";
 
 const DISCORD_API = "https://discord.com/api/v10";
 
-const VERSION = "GPTB-4.2";
-const CSEARCH_VERSION = "CS-1.0";
+const VERSION = "GPTB-4.3";
+const CSEARCH_VERSION = "CS-1.1";
 const MODEL = "@cf/google/gemma-4-26b-a4b-it";
 
 const SEARCH_LIMIT = 5;
@@ -19,7 +19,9 @@ const CSEARCH_TEXT_LIMIT = 9000;
 const CSEARCH_MAX_LINKS = 30;
 const CSEARCH_TIMEOUT = 7000;
 const CSEARCH_DOMAIN_DELAY = 5000;
-const CSEARCH_USER_AGENT = "GPTBot-CSearch/1.0";
+const CSEARCH_REFRESH_AGE = 7 * 24 * 60 * 60 * 1000;
+const CSEARCH_MAX_REDIRECTS = 5;
+const CSEARCH_USER_AGENT = "GPTBot-CSearch/1.1";
 const CSEARCH_GLOBAL_ID = "gptbot-csearch-global-index";
 
 const CSEARCH_SEEDS = [
@@ -148,6 +150,10 @@ Merge repetition, but do not discard unique information. Do not invent details o
 Use meaningful headings and natural paragraphs. Return valid JSON only:
 {"heading":"Your Memory Summary","answer":"The complete essay-style summary."}
 `;
+
+// ========================================
+// GENERAL UTILITIES
+// ========================================
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -548,9 +554,7 @@ function extractMedia(html, pageURL) {
       extractAttribute(tag, "data-src") ||
       extractAttribute(tag, "data-lazy-src");
 
-    if (src) {
-      addUnique(images, canonicalizeURL(src, pageURL));
-    }
+    if (src) addUnique(images, canonicalizeURL(src, pageURL));
   }
 
   const ogVideo =
@@ -566,9 +570,7 @@ function extractMedia(html, pageURL) {
   for (const tag of videoTags.slice(0, 15)) {
     const src = extractAttribute(tag, "src");
 
-    if (src) {
-      addUnique(videos, canonicalizeURL(src, pageURL));
-    }
+    if (src) addUnique(videos, canonicalizeURL(src, pageURL));
   }
 
   return { images, videos };
@@ -587,9 +589,7 @@ function extractLinks(html, pageURL) {
 
     const url = canonicalizeURL(href, pageURL);
 
-    if (url && !links.includes(url)) {
-      links.push(url);
-    }
+    if (url && !links.includes(url)) links.push(url);
 
     if (links.length >= CSEARCH_MAX_LINKS) break;
   }
@@ -628,36 +628,88 @@ async function sha256(value) {
     .join("");
 }
 
-async function fetchBounded(url, acceptedTypes, maxBytes = CSEARCH_PAGE_LIMIT) {
-  if (!isSafePublicURL(url)) {
-    throw new Error("Unsafe URL");
-  }
+// ========================================
+// BOUNDED FETCH WITH REDIRECT VALIDATION
+// ========================================
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), CSEARCH_TIMEOUT);
+async function fetchBounded(
+  inputURL,
+  acceptedTypes,
+  maxBytes = CSEARCH_PAGE_LIMIT
+) {
+  let currentURL = canonicalizeURL(inputURL);
 
-  try {
-    const response = await fetch(url, {
-      method: "GET",
-      redirect: "manual",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": CSEARCH_USER_AGENT,
-        "Accept": acceptedTypes.join(", ")
+  if (!currentURL) throw new Error("Unsafe URL");
+
+  for (let redirects = 0; redirects <= CSEARCH_MAX_REDIRECTS; redirects++) {
+    if (!isSafePublicURL(currentURL)) {
+      throw new Error("Unsafe redirect URL");
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(),
+      CSEARCH_TIMEOUT
+    );
+
+    let response;
+
+    try {
+      response = await fetch(currentURL, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": CSEARCH_USER_AGENT,
+          "Accept": acceptedTypes.join(", ")
+        }
+      });
+    } catch (error) {
+      if (error?.name === "AbortError") {
+        throw new Error("Request timed out");
       }
-    });
+
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
 
     if (response.status >= 300 && response.status < 400) {
-      throw new Error("Redirect not followed");
+      const location = response.headers.get("location");
+
+      try {
+        await response.body?.cancel();
+      } catch {}
+
+      if (!location) throw new Error("Redirect without location");
+
+      if (redirects >= CSEARCH_MAX_REDIRECTS) {
+        throw new Error("Too many redirects");
+      }
+
+      const nextURL = canonicalizeURL(location, currentURL);
+
+      if (!nextURL) throw new Error("Unsafe redirect destination");
+
+      currentURL = nextURL;
+      continue;
     }
 
     if (!response.ok) {
+      try {
+        await response.body?.cancel();
+      } catch {}
+
       throw new Error(`HTTP ${response.status}`);
     }
 
     const type = response.headers.get("content-type") || "";
 
     if (!acceptedTypes.some(x => type.toLowerCase().includes(x))) {
+      try {
+        await response.body?.cancel();
+      } catch {}
+
       throw new Error("Unsupported content type");
     }
 
@@ -668,22 +720,24 @@ async function fetchBounded(url, acceptedTypes, maxBytes = CSEARCH_PAGE_LIMIT) {
     const chunks = [];
     let total = 0;
 
-    while (total < maxBytes) {
-      const { done, value } = await reader.read();
-
-      if (done) break;
-
-      const chunk = value.slice(0, maxBytes - total);
-
-      chunks.push(chunk);
-      total += chunk.length;
-
-      if (chunk.length < value.length) break;
-    }
-
     try {
-      await reader.cancel();
-    } catch {}
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+
+        if (done) break;
+
+        const chunk = value.slice(0, maxBytes - total);
+
+        chunks.push(chunk);
+        total += chunk.length;
+
+        if (chunk.length < value.length) break;
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {}
+    }
 
     const combined = new Uint8Array(total);
     let offset = 0;
@@ -695,11 +749,12 @@ async function fetchBounded(url, acceptedTypes, maxBytes = CSEARCH_PAGE_LIMIT) {
 
     return {
       text: new TextDecoder().decode(combined),
-      contentType: type
+      contentType: type,
+      finalURL: currentURL
     };
-  } finally {
-    clearTimeout(timer);
   }
+
+  throw new Error("Redirect limit reached");
 }
 
 // ========================================
@@ -843,9 +898,7 @@ export class UserMemory extends DurableObject {
   handleAction(body) {
     const action = body.action;
 
-    // ------------------------------------
-    // PERSONAL MEMORY ACTIONS
-    // ------------------------------------
+    // PERSONAL MEMORY
 
     if (action === "get_profile") {
       return this.getProfile();
@@ -947,9 +1000,7 @@ export class UserMemory extends DurableObject {
       return { success: true, saved };
     }
 
-    // ------------------------------------
-    // CSEARCH QUEUE AND INDEX ACTIONS
-    // ------------------------------------
+    // CSEARCH SEED
 
     if (action === "csearch_seed") {
       let added = 0;
@@ -966,6 +1017,8 @@ export class UserMemory extends DurableObject {
 
       return { success: true, added };
     }
+
+    // CSEARCH ENQUEUE
 
     if (action === "csearch_enqueue") {
       let added = 0;
@@ -984,6 +1037,8 @@ export class UserMemory extends DurableObject {
       return { success: true, added };
     }
 
+    // CSEARCH QUEUE
+
     if (action === "csearch_next") {
       const now = Date.now();
 
@@ -994,7 +1049,7 @@ export class UserMemory extends DurableObject {
          ORDER BY priority DESC, queued_at ASC
          LIMIT ?`,
         now,
-        Math.min(Number(body.limit) || CSEARCH_BATCH_SIZE, 5)
+        Math.min(Math.max(Number(body.limit) || CSEARCH_BATCH_SIZE, 1), 5)
       ));
 
       for (const row of rows) {
@@ -1008,14 +1063,23 @@ export class UserMemory extends DurableObject {
     }
 
     if (action === "csearch_retry") {
-      const attempts = Math.min(Number(body.attempts) || 1, 8);
-      const delay = Math.min(3600000, 30000 * Math.pow(2, attempts));
+      const attempts = Math.min(Math.max(Number(body.attempts) || 1, 1), 8);
+
+      const defaultDelay = 30000 * Math.pow(2, attempts);
+      const requestedDelay = Number(body.delay);
+
+      const delay = Number.isFinite(requestedDelay)
+        ? Math.min(3600000, Math.max(5000, requestedDelay))
+        : Math.min(3600000, defaultDelay);
 
       this.sql.exec(
         `INSERT INTO csearch_queue
          (url, depth, priority, source, queued_at, attempts, next_attempt)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(url) DO UPDATE SET
+           depth = excluded.depth,
+           priority = excluded.priority,
+           source = excluded.source,
            attempts = excluded.attempts,
            next_attempt = excluded.next_attempt`,
         body.url,
@@ -1027,8 +1091,10 @@ export class UserMemory extends DurableObject {
         Date.now() + delay
       );
 
-      return { success: true };
+      return { success: true, delay };
     }
+
+    // CSEARCH SAVE PAGE
 
     if (action === "csearch_save_page") {
       const page = body.page;
@@ -1065,6 +1131,8 @@ export class UserMemory extends DurableObject {
 
       return { success: true };
     }
+
+    // CSEARCH DOMAIN
 
     if (action === "csearch_domain") {
       if (body.mode === "get") {
@@ -1156,19 +1224,26 @@ export class UserMemory extends DurableObject {
     if (!canonical) return { added: false };
 
     const existing = this.sql.exec(
-      "SELECT url FROM csearch_pages WHERE url = ?",
+      "SELECT crawled_at FROM csearch_pages WHERE url = ?",
       canonical
     ).one();
 
-    if (existing) return { added: false };
+    // Keep recently indexed pages out of the queue.
+    // Revisit older pages after the refresh interval.
+    if (
+      existing &&
+      Date.now() - Number(existing.crawled_at) < CSEARCH_REFRESH_AGE
+    ) {
+      return { added: false, reason: "Recently indexed" };
+    }
 
     const result = this.sql.exec(
       `INSERT OR IGNORE INTO csearch_queue
        (url, depth, priority, source, queued_at, attempts, next_attempt)
        VALUES (?, ?, ?, ?, ?, 0, 0)`,
       canonical,
-      Math.min(Number(depth) || 0, 10),
-      Math.min(Number(priority) || 0, 100),
+      Math.min(Math.max(Number(depth) || 0, 0), 10),
+      Math.min(Math.max(Number(priority) || 0, 0), 100),
       cleanText(source, 40),
       Date.now()
     );
@@ -1325,6 +1400,7 @@ export class UserMemory extends DurableObject {
       score += (matches / words.length) * 10;
 
       const position = content.indexOf(words[0]);
+
       const snippet = position >= 0
         ? content.slice(Math.max(0, position - 120), position + 320)
         : (row.description || content.slice(0, 350));
@@ -1425,7 +1501,8 @@ function parseRobots(text) {
 function robotsAllows(policy, url) {
   if (!policy || !policy.rules) return true;
 
-  const path = new URL(url).pathname + new URL(url).search;
+  const parsed = new URL(url);
+  const path = parsed.pathname + parsed.search;
 
   let best = null;
 
@@ -1466,10 +1543,8 @@ async function getRobotsPolicy(env, domain) {
   let policy = {
     rules: [],
     sitemaps: [],
-    crawlDelay: 5
+    crawlDelay: 10
   };
-
-  let blocked = false;
 
   try {
     const response = await fetchBounded(
@@ -1479,8 +1554,8 @@ async function getRobotsPolicy(env, domain) {
     );
 
     policy = parseRobots(response.text);
-  } catch (error) {
-    // If robots cannot be read, use a conservative delay.
+  } catch {
+    // Use a conservative delay if robots.txt cannot be retrieved.
     policy.crawlDelay = 10;
   }
 
@@ -1490,7 +1565,7 @@ async function getRobotsPolicy(env, domain) {
     last_fetch: existing?.last_fetch || 0,
     robots: JSON.stringify(policy),
     robots_checked: Date.now(),
-    blocked
+    blocked: false
   });
 
   return policy;
@@ -1503,9 +1578,7 @@ function extractXMLLocations(xml) {
   for (const match of matches) {
     const url = canonicalizeURL(decodeEntities(match[1].trim()));
 
-    if (url && !values.includes(url)) {
-      values.push(url);
-    }
+    if (url && !values.includes(url)) values.push(url);
 
     if (values.length >= 50) break;
   }
@@ -1568,7 +1641,9 @@ async function discoverSitemaps(env, domain, policy) {
 
         added += result.added || 0;
       }
-    } catch {}
+    } catch (error) {
+      console.log("Sitemap discovery skipped:", sitemap, error.message);
+    }
   }
 
   return added;
@@ -1585,7 +1660,7 @@ async function discoverFeeds(env, feedURLs) {
         30000
       );
 
-      const urls = extractFeedURLs(response.text, feedURL);
+      const urls = extractFeedURLs(response.text, response.finalURL);
 
       if (urls.length) {
         const result = await csearchDatabase(env, "csearch_enqueue", {
@@ -1599,7 +1674,9 @@ async function discoverFeeds(env, feedURLs) {
 
         added += result.added || 0;
       }
-    } catch {}
+    } catch (error) {
+      console.log("Feed discovery skipped:", feedURL, error.message);
+    }
   }
 
   return added;
@@ -1620,60 +1697,70 @@ async function seedCSearch(env) {
 }
 
 async function crawlOne(env, item) {
-  const canonical = canonicalizeURL(item.url);
-
-  if (!canonical) {
-    return { success: false, reason: "Invalid URL" };
-  }
-
-  const parsedURL = new URL(canonical);
-  const domain = parsedURL.hostname;
-
-  const stored = await csearchDatabase(env, "csearch_domain", {
-    mode: "get",
-    domain
-  });
-
-  const domainInfo = stored.domain;
-
-  if (domainInfo?.blocked) {
-    return { success: false, permanent: true, reason: "Domain blocked" };
-  }
-
-  const policy = await getRobotsPolicy(env, domain);
-
-  if (!robotsAllows(policy, canonical)) {
-    return {
-      success: false,
-      permanent: true,
-      reason: "Disallowed by robots.txt"
-    };
-  }
-
-  const lastFetch = domainInfo?.last_fetch || 0;
-  const delay = Math.max(
-    CSEARCH_DOMAIN_DELAY,
-    (policy.crawlDelay || 5) * 1000
-  );
-
-  if (Date.now() - lastFetch < delay) {
-    return {
-      success: false,
-      deferred: true,
-      reason: "Domain rate limit"
-    };
-  }
-
-  await csearchDatabase(env, "csearch_domain", {
-    mode: "set",
-    domain,
-    last_fetch: Date.now(),
-    robots: JSON.stringify(policy),
-    robots_checked: domainInfo?.robots_checked || Date.now(),
-    blocked: false
-  });
-
   try {
+    const canonical = canonicalizeURL(item.url);
+
+    if (!canonical) {
+      return {
+        success: false,
+        permanent: true,
+        reason: "Invalid URL"
+      };
+    }
+
+    const parsedURL = new URL(canonical);
+    const domain = parsedURL.hostname;
+
+    const stored = await csearchDatabase(env, "csearch_domain", {
+      mode: "get",
+      domain
+    });
+
+    const domainInfo = stored.domain;
+
+    if (domainInfo?.blocked) {
+      return {
+        success: false,
+        permanent: true,
+        reason: "Domain blocked"
+      };
+    }
+
+    const policy = await getRobotsPolicy(env, domain);
+
+    if (!robotsAllows(policy, canonical)) {
+      return {
+        success: false,
+        permanent: true,
+        reason: "Disallowed by robots.txt"
+      };
+    }
+
+    const lastFetch = domainInfo?.last_fetch || 0;
+
+    const delay = Math.max(
+      CSEARCH_DOMAIN_DELAY,
+      (policy.crawlDelay || 5) * 1000
+    );
+
+    if (Date.now() - lastFetch < delay) {
+      return {
+        success: false,
+        deferred: true,
+        retryDelay: Math.max(5000, delay - (Date.now() - lastFetch)),
+        reason: "Domain rate limit"
+      };
+    }
+
+    await csearchDatabase(env, "csearch_domain", {
+      mode: "set",
+      domain,
+      last_fetch: Date.now(),
+      robots: JSON.stringify(policy),
+      robots_checked: domainInfo?.robots_checked || Date.now(),
+      blocked: false
+    });
+
     const response = await fetchBounded(
       canonical,
       ["text/html", "application/xhtml+xml"],
@@ -1681,6 +1768,26 @@ async function crawlOne(env, item) {
     );
 
     const html = response.text;
+    const finalURL = canonicalizeURL(response.finalURL);
+
+    if (!finalURL) {
+      throw new Error("Invalid final URL");
+    }
+
+    const finalDomain = new URL(finalURL).hostname;
+
+    // If redirected to another domain, check that domain's robots policy.
+    if (finalDomain !== domain) {
+      const finalPolicy = await getRobotsPolicy(env, finalDomain);
+
+      if (!robotsAllows(finalPolicy, finalURL)) {
+        return {
+          success: false,
+          permanent: true,
+          reason: "Redirect destination disallowed by robots.txt"
+        };
+      }
+    }
 
     const canonicalTag = (
       html.match(/<link\b[^>]*rel=["']canonical["'][^>]*>/i) || []
@@ -1690,14 +1797,14 @@ async function crawlOne(env, item) {
       ? extractAttribute(canonicalTag, "href")
       : "";
 
-    const finalURL = canonicalHref
-      ? canonicalizeURL(canonicalHref, canonical)
-      : canonical;
+    const canonicalPageURL = canonicalHref
+      ? canonicalizeURL(canonicalHref, finalURL)
+      : finalURL;
 
     const title =
       extractTitle(html) ||
       extractMeta(html, "og:title") ||
-      domain;
+      finalDomain;
 
     const description =
       extractMeta(html, "description") ||
@@ -1710,24 +1817,28 @@ async function crawlOne(env, item) {
       throw new Error("Insufficient readable page content");
     }
 
-    const media = extractMedia(html, canonical);
-    const links = extractLinks(html, canonical);
-    const feeds = extractFeedLinks(html, canonical);
+    const media = extractMedia(html, finalURL);
+    const links = extractLinks(html, finalURL);
+    const feeds = extractFeedLinks(html, finalURL);
 
     const contentHash = await sha256(content);
 
-    await csearchDatabase(env, "csearch_save_page", {
+    const saved = await csearchDatabase(env, "csearch_save_page", {
       page: {
-        url: finalURL,
+        url: canonicalPageURL,
         title,
         description,
         content,
         content_hash: contentHash,
         images: media.images,
         videos: media.videos,
-        domain
+        domain: new URL(canonicalPageURL).hostname
       }
     });
+
+    if (!saved.success) {
+      throw new Error("Page could not be saved");
+    }
 
     const discovered = links
       .filter(url => url !== canonical && url !== finalURL)
@@ -1748,20 +1859,22 @@ async function crawlOne(env, item) {
       await discoverFeeds(env, feeds);
     }
 
-    // Discover sitemaps on the first crawl of a domain.
     if (!domainInfo?.robots_checked) {
       await discoverSitemaps(env, domain, policy);
     }
 
     return {
       success: true,
-      url: finalURL,
+      url: canonicalPageURL,
+      finalURL,
       discovered: discovered.length
     };
   } catch (error) {
+    console.error("CSearch crawl error:", item.url, error);
+
     return {
       success: false,
-      reason: cleanText(error.message, 200)
+      reason: cleanText(error?.message || "Unknown crawl error", 200)
     };
   }
 }
@@ -1776,23 +1889,51 @@ async function crawlBatch(env, limit = CSEARCH_BATCH_SIZE) {
   const results = [];
 
   for (const item of batch.items || []) {
-    const result = await crawlOne(env, item);
+    try {
+      const result = await crawlOne(env, item);
 
-    if (!result.success && !result.permanent) {
+      if (!result.success && !result.permanent) {
+        const attempts = (item.attempts || 0) + 1;
+
+        if (attempts < 6) {
+          await csearchDatabase(env, "csearch_retry", {
+            url: item.url,
+            depth: item.depth,
+            priority: item.priority,
+            source: item.source,
+            attempts,
+            delay: result.deferred
+              ? Math.max(10000, result.retryDelay || 30000)
+              : undefined
+          });
+        }
+      }
+
+      results.push(result);
+    } catch (error) {
+      console.error("CSearch batch item failed:", item.url, error);
+
       const attempts = (item.attempts || 0) + 1;
 
       if (attempts < 6) {
-        await csearchDatabase(env, "csearch_retry", {
-          url: item.url,
-          depth: item.depth,
-          priority: item.priority,
-          source: item.source,
-          attempts
-        });
+        try {
+          await csearchDatabase(env, "csearch_retry", {
+            url: item.url,
+            depth: item.depth,
+            priority: item.priority,
+            source: item.source,
+            attempts
+          });
+        } catch (retryError) {
+          console.error("CSearch requeue failed:", retryError);
+        }
       }
-    }
 
-    results.push(result);
+      results.push({
+        success: false,
+        reason: "Individual crawl operation failed"
+      });
+    }
   }
 
   return results;
@@ -2103,16 +2244,22 @@ async function generateMemoryEssay(env, allMemories, style) {
     layers = await mapWithConcurrency(
       groups,
       3,
-      async group => runModel(env, [
-        {
-          role: "system",
-          content: SUMMARY_BATCH_PROMPT
-        },
-        {
-          role: "user",
-          content: group.join("\n\n---\n\n")
+      async group => {
+        try {
+          return await runModel(env, [
+            {
+              role: "system",
+              content: SUMMARY_BATCH_PROMPT
+            },
+            {
+              role: "user",
+              content: group.join("\n\n---\n\n")
+            }
+          ], 2200, 0.2);
+        } catch {
+          return group.join("\n\n");
         }
-      ], 2200, 0.2)
+      }
     );
   }
 
@@ -2201,9 +2348,7 @@ async function webSearch(env, query) {
 function selectRelevantMemories(memories, question, limit = 16) {
   const words = question.toLowerCase().match(/[a-z0-9_]{3,}/g) || [];
 
-  if (!words.length) {
-    return memories.slice(0, limit);
-  }
+  if (!words.length) return memories.slice(0, limit);
 
   return memories
     .map((memory, index) => {
@@ -2526,9 +2671,7 @@ async function deliverAnswer(interaction, result) {
 
   let content = `# ${answer.heading}\n\n${answer.answer}`;
 
-  if (extra) {
-    content += `\n\n${extra}`;
-  }
+  if (extra) content += `\n\n${extra}`;
 
   if (sources.length) {
     content += "\n\n**CSearch Sources**";
@@ -2727,7 +2870,10 @@ export default {
           "CSearch source links",
           "Robots.txt compliance",
           "Domain crawl rate limits",
-          "Duplicate URL prevention",
+          "Redirect validation",
+          "Seven-day page refresh",
+          "Crawler retry handling",
+          "Individual crawl error isolation",
           "Live weather",
           "Multi-message long responses"
         ],
@@ -2785,6 +2931,8 @@ export default {
         return json({
           success: true,
           processed: results.length,
+          successful: results.filter(x => x.success).length,
+          failed: results.filter(x => !x.success).length,
           results
         });
       } catch (error) {
