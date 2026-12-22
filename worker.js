@@ -1,9 +1,8 @@
-
 import { DurableObject } from "cloudflare:workers";
 
 const DISCORD_API = "https://discord.com/api/v10";
 
-const VERSION = "GPTB-4.3";
+const VERSION = "GPTB-5.0";
 const CSEARCH_VERSION = "CS-1.1";
 const MODEL = "@cf/google/gemma-4-26b-a4b-it";
 
@@ -40,7 +39,7 @@ const CSEARCH_SEEDS = [
 ];
 
 const SYSTEM_PROMPT = `
-You are GPTBot, an intelligent personal AI assistant for Crystal's Discord server.
+You are GPTBot, an intelligent personal AI assistant.
 
 Be conversational, helpful, adaptable, accurate and context-aware. Answer general questions about programming, technology, gaming, education, science, mathematics, entertainment, creative writing and everyday topics.
 
@@ -72,6 +71,9 @@ GPTBOT:
 - Can retrieve indexed website content and source URLs.
 - Can retrieve live weather using Open-Meteo.
 - Supports individual response styles.
+- Supports multiple independent Discord servers.
+- Personal memories and conversation history follow the Discord user across servers.
+- Server configurations are independent.
 
 CSEARCH:
 - CSearch is GPTBot's built-in public website discovery and search engine.
@@ -89,8 +91,7 @@ CSEARCH:
 
 MEMORY RULES:
 - Memories belong only to the current Discord user.
-- Use relevant memories naturally.
-- Never pretend to remember information that is not stored.
+- The same Discord user has the same personal memories across all servers.
 - Never expose another user's memories.
 - Do not automatically save sensitive personal information, credentials, secrets or medical information.
 - Save useful long-term preferences, interests and ongoing project details when appropriate.
@@ -786,6 +787,17 @@ async function userDatabase(env, userId, action, data = {}) {
   return databaseCall(env, userId, action, data);
 }
 
+async function serverDatabase(env, guildId, action, data = {}) {
+  if (!guildId) throw new Error("Missing server ID.");
+
+  return databaseCall(
+    env,
+    `gptbot-server-${guildId}`,
+    action,
+    data
+  );
+}
+
 async function csearchDatabase(env, action, data = {}) {
   return databaseCall(env, CSEARCH_GLOBAL_ID, action, data);
 }
@@ -897,6 +909,43 @@ export class UserMemory extends DurableObject {
 
   handleAction(body) {
     const action = body.action;
+
+    // SERVER CONFIGURATION
+    // Each server has its own Durable Object.
+    // Server settings use a namespace to avoid
+    // interfering with personal settings.
+
+    if (action === "server_get") {
+      const row = this.sql.exec(
+        "SELECT value FROM settings WHERE key = ?",
+        `server:${body.key}`
+      ).one();
+
+      return {
+        value: row ? JSON.parse(row.value) : null
+      };
+    }
+
+    if (action === "server_set") {
+      this.sql.exec(
+        `INSERT INTO settings (key, value)
+         VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        `server:${body.key}`,
+        JSON.stringify(body.value)
+      );
+
+      return { success: true };
+    }
+
+    if (action === "server_delete") {
+      this.sql.exec(
+        "DELETE FROM settings WHERE key = ?",
+        `server:${body.key}`
+      );
+
+      return { success: true };
+    }
 
     // PERSONAL MEMORY
 
@@ -1228,8 +1277,6 @@ export class UserMemory extends DurableObject {
       canonical
     ).one();
 
-    // Keep recently indexed pages out of the queue.
-    // Revisit older pages after the refresh interval.
     if (
       existing &&
       Date.now() - Number(existing.crawled_at) < CSEARCH_REFRESH_AGE
@@ -1555,7 +1602,6 @@ async function getRobotsPolicy(env, domain) {
 
     policy = parseRobots(response.text);
   } catch {
-    // Use a conservative delay if robots.txt cannot be retrieved.
     policy.crawlDelay = 10;
   }
 
@@ -1776,7 +1822,6 @@ async function crawlOne(env, item) {
 
     const finalDomain = new URL(finalURL).hostname;
 
-    // If redirected to another domain, check that domain's robots policy.
     if (finalDomain !== domain) {
       const finalPolicy = await getRobotsPolicy(env, finalDomain);
 
@@ -2628,6 +2673,170 @@ async function askPersonalAI(env, userId, question, ctx) {
 }
 
 // ========================================
+// SERVER CONFIGURATION
+// ========================================
+
+function hasServerAdminPermission(interaction) {
+  const permissions = BigInt(
+    interaction.member?.permissions || "0"
+  );
+
+  const ADMINISTRATOR = 8n;
+  const MANAGE_GUILD = 32n;
+
+  return Boolean(
+    (permissions & ADMINISTRATOR) ||
+    (permissions & MANAGE_GUILD)
+  );
+}
+
+async function getServerConfig(env, guildId) {
+  const result = await serverDatabase(
+    env,
+    guildId,
+    "server_get",
+    { key: "config" }
+  );
+
+  return result.value || null;
+}
+
+async function saveServerConfig(env, guildId, config) {
+  return serverDatabase(env, guildId, "server_set", {
+    key: "config",
+    value: config
+  });
+}
+
+async function handleServerCommand(interaction, env) {
+  const guildId = interaction.guild_id;
+  const channelId = interaction.channel_id;
+  const command = interaction.data.name;
+
+  if (!guildId) {
+    return {
+      type: 4,
+      data: buildCard(
+        "Server Required",
+        "GPTBot's server commands must be used inside a Discord server.",
+        0xE04444
+      )
+    };
+  }
+
+  if (
+    ["setup", "setchannel", "disable"].includes(command) &&
+    !hasServerAdminPermission(interaction)
+  ) {
+    return {
+      type: 4,
+      data: buildCard(
+        "Permission Required",
+        "You need Manage Server or Administrator permission to use this command.",
+        0xE04444
+      )
+    };
+  }
+
+  if (command === "setup") {
+    const existing = await getServerConfig(env, guildId);
+
+    const config = {
+      enabled: true,
+      channelId,
+      configuredAt: Date.now(),
+      configuredBy: interaction.member?.user?.id || interaction.user?.id || null
+    };
+
+    await saveServerConfig(env, guildId, config);
+
+    return {
+      type: 4,
+      data: buildCard(
+        "GPTBot Configured",
+        `GPTBot is now enabled in <#${channelId}>.\n\nUse **/gpt** to start chatting.\n\n${existing ? "Your previous server configuration has been updated." : "This server now has its own independent configuration."}`
+      )
+    };
+  }
+
+  if (command === "setchannel") {
+    const selected = interaction.data.options?.find(
+      x => x.name === "channel"
+    )?.value;
+
+    if (!selected) {
+      return {
+        type: 4,
+        data: buildCard(
+          "Missing Channel",
+          "Please select a channel.",
+          0xE04444
+        )
+      };
+    }
+
+    const current = await getServerConfig(env, guildId);
+
+    await saveServerConfig(env, guildId, {
+      ...(current || {}),
+      enabled: true,
+      channelId: selected,
+      configuredAt: Date.now(),
+      configuredBy: interaction.member?.user?.id || interaction.user?.id || null
+    });
+
+    return {
+      type: 4,
+      data: buildCard(
+        "Channel Updated",
+        `GPTBot's channel is now <#${selected}>.`
+      )
+    };
+  }
+
+  if (command === "serverinfo") {
+    const config = await getServerConfig(env, guildId);
+
+    return {
+      type: 4,
+      data: buildCard(
+        "GPTBot Server Information",
+        config
+          ? `**Status:** ${config.enabled ? "Enabled" : "Disabled"}\n**AI Channel:** ${config.channelId ? `<#${config.channelId}>` : "Not configured"}\n**Configuration:** ${config.configuredAt ? `<t:${Math.floor(config.configuredAt / 1000)}:R>` : "Unknown"}`
+          : "GPTBot has not been configured in this server. An administrator can run `/setup`."
+      )
+    };
+  }
+
+  if (command === "disable") {
+    const current = await getServerConfig(env, guildId);
+
+    await saveServerConfig(env, guildId, {
+      ...(current || {}),
+      enabled: false,
+      disabledAt: Date.now()
+    });
+
+    return {
+      type: 4,
+      data: buildCard(
+        "GPTBot Disabled",
+        "GPTBot has been disabled in this server. An administrator can enable it again using `/setup`."
+      )
+    };
+  }
+
+  return {
+    type: 4,
+    data: buildCard(
+      "Unknown Command",
+      "This server command is not supported.",
+      0xE04444
+    )
+  };
+}
+
+// ========================================
 // DISCORD INTERACTION RESPONSES
 // ========================================
 
@@ -2761,31 +2970,59 @@ async function processAIInteraction(interaction, env, ctx) {
 }
 
 // ========================================
-// SLASH COMMAND REGISTRATION
+// GLOBAL SLASH COMMAND REGISTRATION
 // ========================================
 
 async function registerCommand(env) {
-  const command = {
-    name: "gpt",
-    description: "Talk to your personal AI assistant",
-    options: [{
-      type: 3,
-      name: "msg",
-      description: "Ask GPTBot anything",
-      required: true,
-      max_length: 1000
-    }]
-  };
+  const commands = [
+    {
+      name: "gpt",
+      description: "Talk to your personal AI assistant",
+      options: [{
+        type: 3,
+        name: "msg",
+        description: "Ask GPTBot anything",
+        required: true,
+        max_length: 1000
+      }]
+    },
+    {
+      name: "setup",
+      description: "Set up GPTBot in this server",
+      default_member_permissions: "32"
+    },
+    {
+      name: "setchannel",
+      description: "Change GPTBot's AI channel",
+      default_member_permissions: "32",
+      options: [{
+        type: 7,
+        name: "channel",
+        description: "The channel GPTBot should use",
+        required: true,
+        channel_types: [0, 5]
+      }]
+    },
+    {
+      name: "serverinfo",
+      description: "View GPTBot's server configuration"
+    },
+    {
+      name: "disable",
+      description: "Disable GPTBot in this server",
+      default_member_permissions: "32"
+    }
+  ];
 
   const response = await fetch(
-    `${DISCORD_API}/applications/${env.DISCORD_APPLICATION_ID}/guilds/${env.GUILD_ID}/commands`,
+    `${DISCORD_API}/applications/${env.DISCORD_APPLICATION_ID}/commands`,
     {
-      method: "POST",
+      method: "PUT",
       headers: {
         "Authorization": `Bot ${env.DISCORD_BOT_TOKEN}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(command)
+      body: JSON.stringify(commands)
     }
   );
 
@@ -2793,17 +3030,23 @@ async function registerCommand(env) {
 
   if (!response.ok) {
     return json({
-      error: "Discord command registration failed",
+      error: "Global command registration failed",
       details: result
     }, response.status);
   }
 
   return json({
     bot: "GPTBot",
-    status: "command registered",
+    status: "global commands registered",
     version: VERSION,
     model: MODEL,
-    command: "/gpt {msg}"
+    commands: [
+      "/gpt {msg}",
+      "/setup",
+      "/setchannel {channel}",
+      "/serverinfo",
+      "/disable"
+    ]
   });
 }
 
@@ -2829,6 +3072,9 @@ export default {
         model: MODEL,
         ai: Boolean(env.AI),
         memory: Boolean(env.USER_DATA),
+        multiServer: true,
+        personalMemorySharing: "Discord user ID",
+        serverConfiguration: "Independent per Discord server",
         memoryLimit: MEMORY_LIMIT,
         memoryCharacterLimit: MEMORY_CHAR_LIMIT,
         csearch: csearch
@@ -2851,6 +3097,15 @@ export default {
         model: MODEL,
         csearch: CSEARCH_VERSION,
         features: [
+          "Public multi-server support",
+          "Global slash command registration",
+          "Independent per-server configuration",
+          "Per-server AI channel selection",
+          "Server enable and disable controls",
+          "Server configuration information",
+          "Shared personal memory across servers",
+          "Shared conversation history across servers",
+          "Shared personal response style across servers",
           "AI conversation",
           "Personal memory (1024 per user, 4000 characters each)",
           "Full essay-style memory summaries",
@@ -2877,7 +3132,13 @@ export default {
           "Live weather",
           "Multi-message long responses"
         ],
-        commands: ["/gpt {msg}"]
+        commands: [
+          "/gpt {msg}",
+          "/setup",
+          "/setchannel {channel}",
+          "/serverinfo",
+          "/disable"
+        ]
       });
     }
 
@@ -2986,27 +3247,113 @@ export default {
       return json({ error: "Unsupported interaction" }, 400);
     }
 
-    if (interaction.data?.name !== "gpt") {
-      return json({ error: "Unknown command" }, 400);
-    }
-
-    if (interaction.channel_id !== env.GPTBOT_CHANNEL_ID) {
+    if (!env.USER_DATA) {
       return json({
         type: 4,
         data: buildCard(
-          "Error - Wrong Channel",
-          "GPTBot can only be used in #gptbot-general.",
+          "Error - Configuration",
+          "GPTBot's database is not configured.",
           0xE04444
         )
       });
     }
 
-    if (!env.AI || !env.USER_DATA) {
+    const commandName = interaction.data?.name;
+
+    // SERVER COMMANDS
+
+    if (
+      ["setup", "setchannel", "serverinfo", "disable"].includes(commandName)
+    ) {
+      try {
+        const response = await handleServerCommand(interaction, env);
+        return json(response);
+      } catch (error) {
+        console.error("Server command error:", error);
+
+        return json({
+          type: 4,
+          data: buildCard(
+            "Server Configuration Error",
+            "GPTBot couldn't update or retrieve this server's configuration. Please try again.",
+            0xE04444
+          )
+        });
+      }
+    }
+
+    // GPT COMMAND
+
+    if (commandName !== "gpt") {
       return json({
         type: 4,
         data: buildCard(
-          "Error - Configuration",
-          "GPTBot's AI or personal memory database is not configured.",
+          "Unknown Command",
+          "This GPTBot command is not recognised.",
+          0xE04444
+        )
+      });
+    }
+
+    if (!interaction.guild_id) {
+      return json({
+        type: 4,
+        data: buildCard(
+          "Server Required",
+          "GPTBot is currently available inside configured Discord servers.",
+          0xE04444
+        )
+      });
+    }
+
+    if (!env.AI) {
+      return json({
+        type: 4,
+        data: buildCard(
+          "Error - AI Configuration",
+          "GPTBot's AI service is not configured.",
+          0xE04444
+        )
+      });
+    }
+
+    let serverConfig;
+
+    try {
+      serverConfig = await getServerConfig(
+        env,
+        interaction.guild_id
+      );
+    } catch (error) {
+      console.error("Server configuration retrieval failed:", error);
+
+      return json({
+        type: 4,
+        data: buildCard(
+          "Configuration Unavailable",
+          "GPTBot couldn't retrieve this server's configuration. Please try again.",
+          0xE04444
+        )
+      });
+    }
+
+    if (!serverConfig?.enabled || !serverConfig?.channelId) {
+      return json({
+        type: 4,
+        data: buildCard(
+          "GPTBot Not Configured",
+          "An administrator needs to run `/setup` before GPTBot can be used here.",
+          0xE04444
+        )
+      });
+    }
+
+    if (interaction.channel_id !== serverConfig.channelId) {
+      return json({
+        type: 4,
+        data: buildCard(
+          "Error - Wrong Channel",
+          `GPTBot is configured to work in <#${serverConfig.channelId}>.`,
           0xE04444
         )
       });
