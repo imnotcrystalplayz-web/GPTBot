@@ -1,4 +1,3 @@
-
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "gptbot",
@@ -24,6 +23,10 @@
       "new_sqlite_classes": ["UserMemory"]
     }
   ],
+
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
 
   "vars": {
     "GUILD_ID": "1584210524151873538",
