@@ -4086,7 +4086,10 @@ async function registerCommand(env) {
       "/serverinfo",
       "/disable",
       "/wallet",
-      "/wallethistory"
+      "/wallethistory",
+      "/topup {amount}",
+      "/topupstatus {request_id}",
+      "/topuprequests"
     ]
   });
 }
