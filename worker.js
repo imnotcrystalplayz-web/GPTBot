@@ -3498,15 +3498,6 @@ async function handleServerCommand(interaction, env) {
     };
   }
 
-    return {
-      type: 4,
-      data: buildCard(
-        "GPTBot Top-Up",
-        `**Amount:** $${amount} USD\n**Server ID:** \`${guildId}\`\n**Requested by:** <@${userId}>\n\nCheckout isn't available yet. Payment integration is coming soon.`
-      )
-    };
-  }
-
   if (command === "topuprequests") {
     if (!hasServerAdminPermission(interaction)) {
       return {
