@@ -3130,13 +3130,21 @@ async function handleServerCommand(interaction, env) {
   if (command === "setup") {
     const existing = await getServerConfig(env, guildId);
 
+    const userId =
+      interaction.member?.user?.id ||
+      interaction.user?.id ||
+      null;
+
     const config = {
       enabled: true,
       channelId,
       configuredAt: Date.now(),
-      configuredBy: interaction.member?.user?.id || interaction.user?.id || null
+      configuredBy: userId,
+      isCreatorServer:
+        existing?.isCreatorServer === true ||
+        Boolean(env.OWNER_ID && userId === env.OWNER_ID)
     };
-
+    
     await saveServerConfig(env, guildId, config);
 
     return {
@@ -3323,7 +3331,16 @@ async function processAIInteraction(interaction, env, ctx) {
     interaction.member?.user?.id ||
     interaction.user?.id;
 
+  let isCreatorServer = false;
+
   try {
+    const serverConfig = await getServerConfig(
+      env,
+      interaction.guild_id
+    );
+
+    isCreatorServer = serverConfig?.isCreatorServer === true;
+
     const result = await askPersonalAI(
       env,
       userId,
@@ -3446,6 +3463,23 @@ async function registerCommand(env) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+        // Website routes
+    const websiteRoutes = {
+      "/": "/index.html",
+      "/pricing": "/pricing.html",
+      "/topup": "/topup.html",
+      "/success": "/success.html"
+    };
+
+    if (request.method === "GET" && websiteRoutes[url.pathname]) {
+      return env.ASSETS.fetch(
+        new Request(
+          new URL(websiteRoutes[url.pathname], request.url),
+          request
+        )
+      );
+    }
 
     if (url.pathname === "/health") {
       let csearch = null;
@@ -3712,7 +3746,7 @@ export default {
       });
     }
 
-    let serverConfig;
+       let serverConfig;
 
     try {
       serverConfig = await getServerConfig(
@@ -3731,6 +3765,9 @@ export default {
         )
       });
     }
+
+    const isCreatorServer =
+      serverConfig?.isCreatorServer === true;
 
     if (!serverConfig?.enabled || !serverConfig?.channelId) {
       return json({
