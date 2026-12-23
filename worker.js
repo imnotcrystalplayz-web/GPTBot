@@ -3144,6 +3144,12 @@ async function handleServerCommand(interaction, env) {
         existing?.isCreatorServer === true ||
         Boolean(env.OWNER_ID && userId === env.OWNER_ID)
     };
+
+    console.log("Creator verification:", {
+  userId,
+  ownerId: env.OWNER_ID,
+  isCreatorServer: config.isCreatorServer
+});
     
     await saveServerConfig(env, guildId, config);
 
