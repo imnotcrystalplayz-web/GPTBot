@@ -810,14 +810,75 @@ async function csearchDatabase(env, action, data = {}) {
   return databaseCall(env, CSEARCH_GLOBAL_ID, action, data);
 }
 
+
+async function walletGet(env, guildId) {
+  return databaseCall(env, guildId, "wallet_get", {
+    guildId
+  });
+}
+
+async function walletHistory(env, guildId) {
+  return databaseCall(env, guildId, "wallet_history", {
+    guildId
+  });
+}
+
+async function topupCreate(env, guildId, userId, amount) {
+  return databaseCall(env, guildId, "topup_create", {
+    guildId,
+    userId,
+    amount
+  });
+}
+
+async function topupStatus(env, guildId, requestId) {
+  return databaseCall(env, guildId, "topup_status", {
+    guildId,
+    requestId
+  });
+}
+
+async function topupList(env, guildId) {
+  return databaseCall(env, guildId, "topup_list", {
+    guildId
+  });
+}
+
+async function walletCredit(env, guildId, amount, description) {
+  return databaseCall(env, guildId, "wallet_credit", {
+    guildId,
+    amount,
+    description
+  });
+}
+
+async function walletRefund(env, guildId, amount, description) {
+  return databaseCall(env, guildId, "wallet_refund", {
+    guildId,
+    amount,
+    description
+  });
+}
+
+async function walletDebit(env, guildId, amount, description) {
+  return databaseCall(env, guildId, "wallet_debit", {
+    guildId,
+    amount,
+    description
+  });
+}
+
+
 // ========================================
 // DURABLE OBJECT DATABASE
 // ========================================
+
 
 export class UserMemory extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
 
+    this.ctx = ctx;
     this.sql = ctx.storage.sql;
 
     this.sql.exec(`
@@ -887,6 +948,39 @@ export class UserMemory extends DurableObject {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS server_wallets (
+        guild_id TEXT PRIMARY KEY,
+        balance_microusd INTEGER NOT NULL DEFAULT 0,
+        total_spent_microusd INTEGER NOT NULL DEFAULT 0,
+        total_deposited_microusd INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS wallet_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        amount_microusd INTEGER NOT NULL,
+        description TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS wallet_transactions_guild_idx
+      ON wallet_transactions(guild_id, created_at);
+      
+      CREATE TABLE IF NOT EXISTS topup_requests (
+        id TEXT PRIMARY KEY,
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        amount_usd INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+CREATE INDEX IF NOT EXISTS topup_requests_guild_idx
+ON topup_requests(guild_id, created_at);
     `);
   }
 
@@ -1253,8 +1347,239 @@ export class UserMemory extends DurableObject {
       };
     }
 
+
+    // WALLET SYSTEM
+
+    if (action === "wallet_get") {
+      const row = Array.from(this.sql.exec(
+        "SELECT * FROM server_wallets WHERE guild_id = ?",
+        body.guildId
+      ))[0] ?? null;
+
+      return {
+        balance: row?.balance_microusd ?? 0,
+        totalSpent: row?.total_spent_microusd ?? 0,
+        totalDeposited: row?.total_deposited_microusd ?? 0
+      };
+    }
+
+    if (action === "wallet_history") {
+      if (!body.guildId) {
+        return { transactions: [] };
+      }
+
+      const transactions = Array.from(this.sql.exec(
+        `SELECT type, amount_microusd, description, created_at
+         FROM wallet_transactions
+         WHERE guild_id = ?
+         ORDER BY created_at DESC
+         LIMIT 10`,
+        body.guildId
+      ));
+
+      return {
+        transactions: transactions.map(tx => ({
+          type: tx.type,
+          amount: tx.amount_microusd,
+          description: tx.description,
+          createdAt: tx.created_at
+        }))
+      };
+    }
+
+    if (action === "topup_create") {
+  const id = crypto.randomUUID();
+  const now = Date.now();
+
+  if (
+    !body.guildId ||
+    !body.userId ||
+    ![1, 5, 10, 25, 50].includes(body.amount)
+  ) {
+    return {
+      success: false,
+      reason: "Invalid top-up request"
+    };
+  }
+
+  this.sql.exec(
+    `INSERT INTO topup_requests
+     (id, guild_id, user_id, amount_usd, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+    id,
+    body.guildId,
+    body.userId,
+    body.amount,
+    now,
+    now
+  );
+
+  return {
+    success: true,
+    requestId: id,
+    status: "pending"
+  };
+}
+
+    if (action === "topup_status") {
+  if (!body.guildId || !body.requestId) {
+    return { success: false, reason: "Missing request details" };
+  }
+
+  const row = Array.from(this.sql.exec(
+    `SELECT id, guild_id, user_id, amount_usd, status,
+            created_at, updated_at
+     FROM topup_requests
+     WHERE id = ? AND guild_id = ?`,
+    body.requestId,
+    body.guildId
+  ))[0] ?? null;
+
+  return {
+    success: true,
+    request: row
+  };
+}
+
+    if (action === "topup_list") {
+  if (!body.guildId) {
+    return { success: false, requests: [] };
+  }
+
+  const requests = Array.from(this.sql.exec(
+    `SELECT id, user_id, amount_usd, status, created_at
+     FROM topup_requests
+     WHERE guild_id = ?
+     ORDER BY created_at DESC
+     LIMIT 10`,
+    body.guildId
+  ));
+
+  return {
+    success: true,
+    requests
+  };
+}
+
+      if (action === "wallet_credit") {
+      const amount = Math.floor(Number(body.amount));
+
+      if (!body.guildId || !Number.isSafeInteger(amount) || amount <= 0) {
+        return { success: false, reason: "Invalid credit" };
+      }
+
+      const now = Date.now();
+
+      return this.ctx.storage.transactionSync(() => {
+        this.sql.exec(
+          `INSERT INTO server_wallets
+           (guild_id, balance_microusd, total_spent_microusd, total_deposited_microusd, updated_at)
+           VALUES (?, ?, 0, ?, ?)
+           ON CONFLICT(guild_id) DO UPDATE SET
+             balance_microusd = balance_microusd + excluded.balance_microusd,
+             total_deposited_microusd = total_deposited_microusd + excluded.total_deposited_microusd,
+             updated_at = excluded.updated_at`,
+          body.guildId,
+          amount,
+          amount,
+          now
+        );
+
+        this.sql.exec(
+          `INSERT INTO wallet_transactions
+           (guild_id, type, amount_microusd, description, created_at)
+           VALUES (?, 'credit', ?, ?, ?)`,
+          body.guildId,
+          amount,
+          cleanText(body.description || "Wallet credit", 200),
+          now
+        );
+
+        return { success: true };
+      });
+    }
+
+        if (action === "wallet_refund") {
+      const amount = Math.floor(Number(body.amount));
+
+      if (!body.guildId || !Number.isSafeInteger(amount) || amount <= 0) {
+        return { success: false, reason: "Invalid refund" };
+      }
+
+      const now = Date.now();
+
+      return this.ctx.storage.transactionSync(() => {
+        this.sql.exec(
+          `INSERT INTO server_wallets
+           (guild_id, balance_microusd, total_spent_microusd, total_deposited_microusd, updated_at)
+           VALUES (?, ?, 0, 0, ?)
+           ON CONFLICT(guild_id) DO UPDATE SET
+             balance_microusd = balance_microusd + excluded.balance_microusd,
+             updated_at = excluded.updated_at`,
+          body.guildId,
+          amount,
+          now
+        );
+
+        this.sql.exec(
+          `INSERT INTO wallet_transactions
+           (guild_id, type, amount_microusd, description, created_at)
+           VALUES (?, 'refund', ?, ?, ?)`,
+          body.guildId,
+          amount,
+          cleanText(body.description || "GPT request refund", 200),
+          now
+        );
+
+        return { success: true };
+      });
+    }
+    
+        if (action === "wallet_debit") {
+      const amount = Math.floor(Number(body.amount));
+
+      if (!body.guildId || !Number.isSafeInteger(amount) || amount <= 0) {
+        return { success: false, reason: "Invalid debit" };
+      }
+
+      const now = Date.now();
+
+      return this.ctx.storage.transactionSync(() => {
+        const result = this.sql.exec(
+          `UPDATE server_wallets
+           SET balance_microusd = balance_microusd - ?,
+               total_spent_microusd = total_spent_microusd + ?,
+               updated_at = ?
+           WHERE guild_id = ?
+             AND balance_microusd >= ?`,
+          amount,
+          amount,
+          now,
+          body.guildId,
+          amount
+        );
+
+        if (result.rowsWritten !== 1) {
+          return { success: false, reason: "Insufficient balance" };
+        }
+
+        this.sql.exec(
+          `INSERT INTO wallet_transactions
+           (guild_id, type, amount_microusd, description, created_at)
+           VALUES (?, 'debit', ?, ?, ?)`,
+          body.guildId,
+          amount,
+          cleanText(body.description || "GPT usage", 200),
+          now
+        );
+
+        return { success: true };
+      });
+    }
+
     return { error: "Unknown database action" };
   }
+
 
   getMeta(key) {
     const row = Array.from(this.sql.exec(
@@ -3127,6 +3452,218 @@ async function handleServerCommand(interaction, env) {
     };
   }
 
+        if (command === "topup") {
+    const userId =
+      interaction.member?.user?.id ||
+      interaction.user?.id;
+
+    const amount =
+      interaction.data.options?.find(
+        option => option.name === "amount"
+      )?.value;
+
+    if (![1, 5, 10, 25, 50].includes(amount)) {
+      return {
+        type: 4,
+        data: buildCard(
+          "Invalid Top-Up",
+          "Please select a valid top-up amount."
+        )
+      };
+    }
+
+    const result = await topupCreate(
+      env,
+      guildId,
+      userId,
+      amount
+    );
+
+    if (!result.success) {
+      return {
+        type: 4,
+        data: buildCard(
+          "Top-Up Failed",
+          "GPTBot couldn't save your top-up request. Please try again."
+        )
+      };
+    }
+
+    return {
+      type: 4,
+      data: buildCard(
+        "Top-Up Request Created",
+        `**Amount:** $${amount} USD\n**Request ID:** \`${result.requestId}\`\n**Server ID:** \`${guildId}\`\n**Requested by:** <@${userId}>\n**Status:** Pending\n\nYour request has been recorded. Payment checkout is coming soon.`
+      )
+    };
+  }
+
+    return {
+      type: 4,
+      data: buildCard(
+        "GPTBot Top-Up",
+        `**Amount:** $${amount} USD\n**Server ID:** \`${guildId}\`\n**Requested by:** <@${userId}>\n\nCheckout isn't available yet. Payment integration is coming soon.`
+      )
+    };
+  }
+
+  if (command === "topuprequests") {
+    if (!hasServerAdminPermission(interaction)) {
+      return {
+        type: 4,
+        data: buildCard(
+          "Permission Required",
+          "You need Manage Server or Administrator permission.",
+          0xE04444
+        )
+      };
+    }
+
+    const result = await topupList(env, guildId);
+
+    if (!result.requests?.length) {
+      return {
+        type: 4,
+        data: buildCard(
+          "Top-Up Requests",
+          "No top-up requests have been recorded."
+        )
+      };
+    }
+
+    const lines = result.requests.map(request =>
+      `**$${request.amount_usd} USD** — ${request.status.toUpperCase()}\nRequester: <@${request.user_id}>\nID: \`${request.id}\`\n<t:${Math.floor(request.created_at / 1000)}:R>`
+    );
+
+    return {
+      type: 4,
+      data: buildCard(
+        "Recent Top-Up Requests",
+        lines.join("\n\n")
+      )
+    };
+  }
+
+  if (command === "topupstatus") {
+    const requestId =
+      interaction.data.options?.find(
+        option => option.name === "request_id"
+      )?.value;
+
+    const result = await topupStatus(
+      env,
+      guildId,
+      requestId
+    );
+
+    const request = result.request;
+
+    if (!request) {
+      return {
+        type: 4,
+        data: buildCard(
+          "Request Not Found",
+          "No matching top-up request was found in this server."
+        )
+      };
+    }
+
+    const userId =
+      interaction.member?.user?.id ||
+      interaction.user?.id;
+
+    if (
+      request.user_id !== userId &&
+      !hasServerAdminPermission(interaction)
+    ) {
+      return {
+        type: 4,
+        data: buildCard(
+          "Permission Required",
+          "Only the requester or a server administrator can view this request.",
+          0xE04444
+        )
+      };
+    }
+
+    return {
+      type: 4,
+      data: buildCard(
+        "Top-Up Request Status",
+        `**Request ID:** \`${request.id}\`\n**Amount:** $${request.amount_usd} USD\n**Status:** ${request.status}\n**Created:** <t:${Math.floor(request.created_at / 1000)}:R>`
+      )
+    };
+  }
+
+  if (command === "wallet") {
+    const config = await getServerConfig(env, guildId);
+
+    if (config?.isCreatorServer === true) {
+      return {
+        type: 4,
+        data: buildCard(
+          "GPTBot Server Wallet",
+          "**Balance:** Unlimited\n**Pricing:** Free for this server."
+        )
+      };
+    }
+
+    const wallet = await walletGet(env, guildId);
+
+    const balance = (wallet.balance / 1000000).toFixed(6);
+    const deposited = (wallet.totalDeposited / 1000000).toFixed(6);
+    const spent = (wallet.totalSpent / 1000000).toFixed(6);
+
+    return {
+      type: 4,
+      data: buildCard(
+        "GPTBot Server Wallet",
+        `**Available Balance:** $${balance} USD\n**Total Deposited:** $${deposited} USD\n**Total Spent:** $${spent} USD\n\nUse **/topup** to add funds.`
+      )
+    };
+  }
+
+    if (command === "wallethistory") {
+    const config = await getServerConfig(env, guildId);
+
+    if (config?.isCreatorServer === true) {
+      return {
+        type: 4,
+        data: buildCard(
+          "Wallet History",
+          "This server has unlimited GPTBot usage, so no wallet transactions are recorded."
+        )
+      };
+    }
+
+    const history = await walletHistory(env, guildId);
+
+    if (!history.transactions?.length) {
+      return {
+        type: 4,
+        data: buildCard(
+          "Wallet History",
+          "No wallet transactions have been recorded yet."
+        )
+      };
+    }
+
+    const lines = history.transactions.slice(0, 10).map(tx => {
+      const amount = (tx.amount / 1000000).toFixed(6);
+      const date = Math.floor(tx.createdAt / 1000);
+
+      return `**${tx.type.toUpperCase()}** — $${amount} USD\n<t:${date}:R>\n${tx.description || "No description"}`;
+    });
+
+    return {
+      type: 4,
+      data: buildCard(
+        "Recent Wallet Transactions",
+        lines.join("\n\n")
+      )
+    };
+  }
+
   if (command === "setup") {
     const existing = await getServerConfig(env, guildId);
 
@@ -3329,6 +3866,7 @@ async function deliverAnswer(interaction, result) {
   }
 }
 
+
 async function processAIInteraction(interaction, env, ctx) {
   const question =
     interaction.data.options?.find(option => option.name === "msg")?.value?.trim() || "";
@@ -3337,15 +3875,55 @@ async function processAIInteraction(interaction, env, ctx) {
     interaction.member?.user?.id ||
     interaction.user?.id;
 
-  let isCreatorServer = false;
+  const guildId = interaction.guild_id;
+
+  let reserved = false;
 
   try {
     const serverConfig = await getServerConfig(
       env,
-      interaction.guild_id
+      guildId
     );
 
-    isCreatorServer = serverConfig?.isCreatorServer === true;
+    const isCreatorServer =
+      serverConfig?.isCreatorServer === true;
+
+    // WALLET CHECK AND RESERVATION
+
+    if (!isCreatorServer) {
+      const debit = await walletDebit(
+        env,
+        guildId,
+        250,
+        "GPT request"
+      );
+
+      if (!debit.success) {
+        await editInteractionResponse(
+          interaction.application_id,
+          interaction.token,
+          {
+            flags: 32768 | 64,
+            allowed_mentions: { parse: [] },
+            components: [{
+              type: 17,
+              accent_color: 0xE04444,
+              components: [{
+                type: 10,
+                content:
+                  "# Insufficient Balance\n\nThis server doesn't have enough GPTBot credits. Please top up your server wallet to continue."
+              }]
+            }]
+          }
+        );
+
+        return;
+      }
+
+      reserved = true;
+    }
+
+    // AI PROCESSING
 
     const result = await askPersonalAI(
       env,
@@ -3355,8 +3933,26 @@ async function processAIInteraction(interaction, env, ctx) {
     );
 
     await deliverAnswer(interaction, result);
+
+    // Successful delivery: keep the charge.
+    reserved = false;
+
   } catch (error) {
     console.error("GPTBot AI error:", error);
+
+    // Refund failed requests.
+    if (reserved) {
+      try {
+        await walletRefund(
+          env,
+          guildId,
+          250,
+          "Refund - failed GPT request"
+        );
+      } catch (refundError) {
+        console.error("Wallet refund failed:", refundError);
+      }
+    }
 
     try {
       await editInteractionResponse(
@@ -3399,6 +3995,11 @@ async function registerCommand(env) {
       }]
     },
     {
+      name: "topuprequests",
+      description: "View recent server top-up requests",
+      default_member_permissions: "32"
+    },
+    {
       name: "setup",
       description: "Set up GPTBot in this server",
       default_member_permissions: "32"
@@ -3423,7 +4024,42 @@ async function registerCommand(env) {
       name: "disable",
       description: "Disable GPTBot in this server",
       default_member_permissions: "32"
-    }
+    },
+    {
+      name: "wallet",
+      description: "View this server's GPTBot wallet balance"
+    },
+    {
+      name: "topupstatus",
+      description: "Check a top-up request",
+      options: [{
+        type: 3,
+        name: "request_id",
+        description: "The top-up request ID",
+        required: true
+      }]
+    },
+    {
+      name: "wallethistory",
+      description: "View recent GPTBot wallet transactions"
+    },
+    {
+  name: "topup",
+  description: "Top up this server's GPTBot wallet",
+  options: [{
+    type: 4,
+    name: "amount",
+    description: "Amount to top up in USD",
+    required: true,
+    choices: [
+      { name: "$1 USD", value: 1 },
+      { name: "$5 USD", value: 5 },
+      { name: "$10 USD", value: 10 },
+      { name: "$25 USD", value: 25 },
+      { name: "$50 USD", value: 50 }
+    ]
+  }]
+}
   ];
 
   const response = await fetch(
@@ -3457,7 +4093,9 @@ async function registerCommand(env) {
       "/setup",
       "/setchannel {channel}",
       "/serverinfo",
-      "/disable"
+      "/disable",
+      "/wallet",
+      "/wallethistory"
     ]
   });
 }
