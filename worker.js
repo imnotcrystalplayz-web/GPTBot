@@ -3215,7 +3215,7 @@ async function getImageInputFromInteraction(interaction) {
 
   // No GPTBot-specific 6 MB attachment cap. The platform, Discord upload,
   // model payload, and Worker memory limits still apply.
-  const response = await fetch(url.toString(), { method: "GET", redirect: "error" });
+  const response = await fetch(url.toString(), { method: "GET", redirect: "manual" });
   if (!response.ok) throw new Error(`Discord image download failed (HTTP ${response.status}).`);
 
   const buffer = await response.arrayBuffer();
